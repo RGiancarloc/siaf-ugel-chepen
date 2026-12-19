@@ -56,7 +56,7 @@ class ParsedSiafData:
 
 
 _DATE_RE = re.compile(r"\b(\d{2}/\d{2}/\d{4})\b")
-_CUENTA_RE = re.compile(r"\b(\d{4}\.\d{4,6})\b")
+_CUENTA_RE = re.compile(r"\b(\d{4}\.\d{2,6})\b")
 _SUBCTA_TOTAL_RE = re.compile(
     r"MOV\.?\s*AL\s*MES\s*SUB[-\s]*CTA[:\s]*([0-9.]+)?.*?([\d,]+\.\d{2})\s+([\d,]+\.\d{2})(?:\s+(-?[\d,]+\.\d{2}))?",
     re.IGNORECASE,
@@ -220,6 +220,12 @@ def parse_pdf_siaf(file_bytes: bytes) -> ParsedSiafData:
         if pdf.pages:
             first_text = pdf.pages[0].extract_text() or ""
             anio, ue = _extract_header_metadata(first_text)
+            m_may = re.search(r"CUENTA\s+MAYOR\s*[:\-]?\s*(\d{4})\b", first_text, re.IGNORECASE)
+            if not m_may:
+                m_may = re.search(r"\b(\d{4})\.\d{2,6}\b", first_text)
+            if m_may:
+                current_mayor = int(m_may.group(1))
+                current_subcta = 0
 
         for page in pdf.pages:
             page_records: list[dict[str, Any]] = []
@@ -519,7 +525,7 @@ def _parse_pdf_text_lines(
                 subtotals.append(sub)
             continue
         m_cta = _CUENTA_RE.search(clean)
-        if m_cta and not _DATE_RE.search(clean):
+        if m_cta and not _DATE_RE.search(clean) and not re.search(r"\b[IGC][A-Z]-\d+", clean):
             flush_buffer()
             current_mayor, current_subcta = parse_cuenta(m_cta.group(1))
             continue

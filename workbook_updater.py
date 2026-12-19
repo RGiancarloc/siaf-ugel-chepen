@@ -35,7 +35,7 @@ _CUENTA_MAYOR_RE = re.compile(
     r"CUENTA\s+MAYOR\s*[:\-]?\s*(\d{4})\s*([^\n\r]*)",
     re.IGNORECASE,
 )
-_SUBCTA_CODE_RE = re.compile(r"^(\d{4}\.\d{4,6})$")
+_SUBCTA_CODE_RE = re.compile(r"^(\d{4}\.\d{2,6})$")
 _LEVEL2_CODE_RE = re.compile(r"^(\d{4}\.\d{2})$")
 _SIAF_REF_RE = re.compile(r"([NRGC])\s*[/ ]\s*(\d{6,10})", re.IGNORECASE)
 
@@ -223,8 +223,10 @@ def _update_hierarchical_sheet(
     level2_rows: dict[str, int] = {}
     mayor_total_row: int | None = None
     month_col_default = 1
+    default_template_row: int | None = None
 
     current_subcta: str | None = None
+    last_level2_code: str | None = None
 
     for r_idx in range(1, ws.max_row + 1):
         row_vals = [ws.cell(r_idx, c).value for c in range(1, 7)]
@@ -238,7 +240,17 @@ def _update_hierarchical_sheet(
 
         if _LEVEL2_CODE_RE.match(a_str):
             level2_rows[a_str] = r_idx
+            last_level2_code = a_str
             current_subcta = None
+            if a_str not in subcta_blocks:
+                subcta_blocks[a_str] = {
+                    "header_row": r_idx,
+                    "last_row": r_idx,
+                    "last_month": "",
+                    "month_col": month_col_default,
+                    "template_row": None,
+                    "month_template_row": None,
+                }
             continue
 
         if _SUBCTA_CODE_RE.match(b_str):
@@ -248,16 +260,20 @@ def _update_hierarchical_sheet(
                 "last_row": r_idx,
                 "last_month": "",
                 "month_col": month_col_default,
+                "template_row": None,
+                "month_template_row": None,
             }
             continue
 
-        if current_subcta is not None:
+        active_subcta = current_subcta or last_level2_code
+        if active_subcta is not None:
             m_found = _find_month_in_row(row_vals)
             if m_found and e_val is None:
                 m_name, m_col = m_found
-                subcta_blocks[current_subcta]["last_month"] = m_name
-                subcta_blocks[current_subcta]["month_col"] = m_col
-                subcta_blocks[current_subcta]["last_row"] = r_idx
+                subcta_blocks[active_subcta]["last_month"] = m_name
+                subcta_blocks[active_subcta]["month_col"] = m_col
+                subcta_blocks[active_subcta]["last_row"] = r_idx
+                subcta_blocks[active_subcta]["month_template_row"] = r_idx
                 month_col_default = m_col
                 continue
 
@@ -265,17 +281,22 @@ def _update_hierarchical_sheet(
                 fecha_norm = _normalize_date_str(b_val)
                 siaf_norm = _normalize_siaf_ref(c_val)
                 monto_norm = round(parse_amount(e_val), 2)
-                existing_keys.add((current_subcta, siaf_norm, monto_norm))
-                existing_keys.add((current_subcta, fecha_norm, monto_norm))
+                existing_keys.add((active_subcta, siaf_norm, monto_norm))
+                existing_keys.add((active_subcta, fecha_norm, monto_norm))
                 existing_count += 1
-                subcta_blocks[current_subcta]["last_row"] = r_idx
+                subcta_blocks[active_subcta]["last_row"] = r_idx
+                subcta_blocks[active_subcta]["template_row"] = r_idx
+                default_template_row = r_idx
 
     # Identificar registros faltantes del PDF agrupados por subcuenta
     missing_by_subcta: dict[str, list[dict[str, Any]]] = {}
     inserted_records: list[dict[str, Any]] = []
 
     for _, row in pdf_df.iterrows():
-        sub_code = _subcta_code_from_int(int(row["mayor"]), int(row["subCta"]))
+        m_int = int(row["mayor"])
+        s_int = int(row["subCta"])
+        cand_2 = f"{m_int}.{str(s_int).zfill(2)}"
+        sub_code = cand_2 if cand_2 in subcta_blocks else _subcta_code_from_int(m_int, s_int)
         siaf_ref = _normalize_siaf_ref(row.get("tipo_registro", ""))
         fecha_doc = _normalize_date_str(row.get("fecha_documento", ""))
         monto = round(parse_amount(row.get("debe", 0.0)) - parse_amount(row.get("haber", 0.0)), 2)
@@ -299,6 +320,7 @@ def _update_hierarchical_sheet(
     # Insertar de abajo hacia arriba para no desplazar índices de filas superiores
     bold_font = Font(name="Calibri", size=10, bold=True)
     data_font = Font(name="Calibri", size=10)
+    from copy import copy
     from openpyxl.styles import Border, Side
     thin_side = Side(style="thin", color="BFBFBF")
     month_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
@@ -328,6 +350,48 @@ def _update_hierarchical_sheet(
                 end_column=max_c,
             )
 
+    # Capturar estilos exactos de fila plantilla antes de insertar filas
+    def _capture_row_styles(tpl_row: int | None) -> dict[int, dict[str, Any]]:
+        styles: dict[int, dict[str, Any]] = {}
+        if tpl_row is None:
+            return styles
+        for col_i in range(1, 7):
+            src = ws.cell(tpl_row, col_i)
+            styles[col_i] = {
+                "font": copy(src.font),
+                "border": copy(src.border),
+                "alignment": copy(src.alignment),
+                "fill": copy(src.fill),
+                "number_format": src.number_format,
+            }
+        return styles
+
+    def _apply_data_row_styles(row_idx: int, col_styles: dict[int, dict[str, Any]]) -> None:
+        if col_styles:
+            for col_i in range(2, 6):
+                cell = ws.cell(row_idx, col_i)
+                st_dict = col_styles.get(col_i)
+                if st_dict:
+                    cell.font = copy(st_dict["font"])
+                    cell.border = copy(st_dict["border"])
+                    cell.alignment = copy(st_dict["alignment"])
+                    if st_dict["fill"] and st_dict["fill"].fill_type:
+                        cell.fill = copy(st_dict["fill"])
+                    if st_dict["number_format"]:
+                        cell.number_format = st_dict["number_format"]
+        else:
+            ws.cell(row_idx, 2).font = data_font
+            ws.cell(row_idx, 3).font = data_font
+            c_d = ws.cell(row_idx, 4)
+            c_d.font = data_font
+            c_d.alignment = Alignment(wrap_text=True, vertical="center")
+            c_e = ws.cell(row_idx, 5)
+            c_e.font = data_font
+            c_e.number_format = "#,##0.00"
+            c_e.alignment = Alignment(horizontal="right")
+
+    default_col_styles = _capture_row_styles(default_template_row)
+
     # Ordenar subcuentas existentes por su last_row descendente
     ordered_existing = sorted(
         [sc for sc in missing_by_subcta if sc in subcta_blocks],
@@ -340,6 +404,7 @@ def _update_hierarchical_sheet(
         block = subcta_blocks[sub_code]
         insert_at = block["last_row"] + 1
         last_month = block["last_month"]
+        col_styles = _capture_row_styles(block.get("template_row")) or default_col_styles
 
         rows_to_insert: list[tuple[str | None, Any, Any, Any, Any, bool]] = []
         for rec in recs:
@@ -354,14 +419,11 @@ def _update_hierarchical_sheet(
             if is_month_hdr and col_a:
                 _style_month_row(r, col_a)
             else:
-                ws.cell(r, 2, col_b).font = data_font
-                ws.cell(r, 3, col_c).font = data_font
-                ws.cell(r, 4, col_d).font = data_font
-                c_e = ws.cell(r, 5, col_e)
-                c_e.font = data_font
-                if col_e is not None:
-                    c_e.number_format = "#,##0.00"
-                    c_e.alignment = Alignment(horizontal="right")
+                ws.cell(r, 2, col_b)
+                ws.cell(r, 3, col_c)
+                ws.cell(r, 4, col_d)
+                ws.cell(r, 5, col_e)
+                _apply_data_row_styles(r, col_styles)
 
     # Si hay subcuentas nuevas que no existían en la hoja, agregarlas antes del final
     new_subctas = [sc for sc in missing_by_subcta if sc not in subcta_blocks]
@@ -376,11 +438,11 @@ def _update_hierarchical_sheet(
                     _style_month_row(append_row, rec["mes_nombre"])
                     last_month = rec["mes_nombre"]
                     append_row += 1
-                ws.cell(append_row, 2, rec["fecha_documento"]).font = data_font
-                ws.cell(append_row, 3, rec["siaf"]).font = data_font
-                ws.cell(append_row, 4, rec["detalle"]).font = data_font
-                c_e = ws.cell(append_row, 5, rec["monto"])
-                c_e.number_format = "#,##0.00"
+                ws.cell(append_row, 2, rec["fecha_documento"])
+                ws.cell(append_row, 3, rec["siaf"])
+                ws.cell(append_row, 4, rec["detalle"])
+                ws.cell(append_row, 5, rec["monto"])
+                _apply_data_row_styles(append_row, default_col_styles)
                 append_row += 1
 
     # Recalcular totales en Columna F para subcuentas, nivel 2 y cuenta mayor

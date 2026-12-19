@@ -6,6 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from exporters import export_any_format
+from parsers import ParsedSiafData, parse_any_format
 from reconciler import ReconciliationResult, reconcile_incremental
 from siaf_schema import UNIDAD_EJECUTORA_DEFAULT
 from universal_converter import UniversalReportConverter
@@ -221,20 +222,30 @@ with st.sidebar:
 # Carga de archivos
 base_bytes: bytes | None = None
 incoming_bytes: bytes | None = None
+mayor_pdf_files: list[tuple[str, bytes]] = []
 incoming_fmt_effective = st.session_state.input_fmt
 
 if mode == "Actualización por Cuenta Mayor (PDF → Libro XLSX)":
     c1, c2 = st.columns(2)
     with c1:
-        st.subheader("1. Reporte SIAF en PDF")
-        pdf_file = st.file_uploader("Subir PDF (Análisis Cuenta Registro)", type=["pdf"], key="mayor_pdf_up")
-        if pdf_file is not None:
-            incoming_bytes = pdf_file.read()
+        st.subheader("1. Reportes SIAF en PDF (máx. 50)")
+        pdf_files = st.file_uploader(
+            "Subir PDFs (Análisis Cuenta Registro)",
+            type=["pdf"],
+            accept_multiple_files=True,
+            key="mayor_pdf_up",
+        )
+        if pdf_files:
+            if len(pdf_files) > 50:
+                st.error(f"Se subieron {len(pdf_files)} archivos. El máximo permitido es 50 reportes PDF por subida.")
+            else:
+                mayor_pdf_files = [(f.name, f.getvalue()) for f in pdf_files]
+                st.caption(f"📄 **{len(mayor_pdf_files)}** reporte(s) PDF listo(s) para procesar.")
     with c2:
         st.subheader("2. Libro Excel Multi-Hoja (.xlsx)")
         xlsx_file = st.file_uploader("Subir libro Excel (.xlsx)", type=["xlsx"], key="mayor_xlsx_up")
         if xlsx_file is not None:
-            base_bytes = xlsx_file.read()
+            base_bytes = xlsx_file.getvalue()
 
 elif mode == "Modo Conciliación / Actualización":
     c1, c2 = st.columns(2)
@@ -261,42 +272,88 @@ elif mode == "Modo Conciliación / Actualización":
             base_bytes = base_file.read()
 
 # Procesamiento y Panel de Auditoría
-if mode == "Actualización por Cuenta Mayor (PDF → Libro XLSX)" and base_bytes and incoming_bytes:
-    wb_res = update_workbook_from_pdf(incoming_bytes, base_bytes)
+if mode == "Actualización por Cuenta Mayor (PDF → Libro XLSX)" and base_bytes and mayor_pdf_files:
+    import hashlib
 
-    st.divider()
-    st.subheader("🎯 Detección Automática y Actualización de Hoja")
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Cuenta Mayor (PDF)", wb_res.cuenta_mayor or "No detectada")
-    k2.metric("Hoja Excel Coincidente", wb_res.matched_sheet)
-    k3.metric("Registros Existentes", wb_res.existing_count)
-    k4.metric("Datos Faltantes Insertados", wb_res.inserted_count)
+    h = hashlib.md5(base_bytes)
+    for _pname, _pbytes in mayor_pdf_files:
+        h.update(_pname.encode("utf-8", errors="ignore"))
+        h.update(_pbytes)
+    mayor_cache_key = f"mayor_batch_{h.hexdigest()}"
 
-    st.caption(
-        f"Descripción: **{wb_res.cuenta_mayor_desc or 'N/A'}** | "
-        f"Formato detectado en hoja: `{wb_res.sheet_layout}` | "
-        f"Hojas en el libro: `{len(wb_res.all_sheets)}`"
-    )
-
-    if wb_res.warnings:
-        for w in wb_res.warnings:
-            st.warning(w)
-
-    if wb_res.inserted_count > 0:
-        st.success(
-            f"Se insertaron **{wb_res.inserted_count}** registros faltantes en la hoja **{wb_res.matched_sheet}**."
-        )
-        st.dataframe(wb_res.inserted_df, use_container_width=True, height=340)
-    else:
-        st.info("La hoja seleccionada ya se encuentra al día; no se detectaron registros faltantes.")
-
-    st.download_button(
-        label=f"⬇️ Descargar Libro Excel Actualizado (Hoja {wb_res.matched_sheet})",
-        data=wb_res.updated_xlsx_bytes,
-        file_name=f"Analisis_Cuentas_UGEL301_Act_{wb_res.cuenta_mayor or 'SIAF'}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    run_mayor_clicked = st.button(
+        "🔄 Actualizar hoja Analisis de cuentas",
         type="primary",
+        key=f"btn_mayor_{mayor_cache_key}",
     )
+
+    if run_mayor_clicked:
+        progress_bar = st.progress(0, text=f"Iniciando procesamiento de {len(mayor_pdf_files)} reporte(s)...")
+        current_xlsx = base_bytes
+        batch_results = []
+        total_pdfs = len(mayor_pdf_files)
+        for idx, (pname, pbytes) in enumerate(mayor_pdf_files, start=1):
+            progress_bar.progress((idx - 1) / total_pdfs, text=f"Procesando {idx}/{total_pdfs}: {pname}")
+            wb_res = update_workbook_from_pdf(pbytes, current_xlsx)
+            current_xlsx = wb_res.updated_xlsx_bytes
+            batch_results.append((pname, wb_res))
+        progress_bar.progress(1.0, text="✅ Procesamiento completado.")
+        st.session_state[mayor_cache_key] = {
+            "final_xlsx": current_xlsx,
+            "results": batch_results,
+        }
+
+    if mayor_cache_key not in st.session_state:
+        st.info(
+            f"Listo para procesar **{len(mayor_pdf_files)}** reporte(s) PDF sobre el libro Excel. "
+            "Presiona **🔄 Actualizar hoja Analisis de cuentas** para iniciar."
+        )
+    else:
+        batch_data = st.session_state[mayor_cache_key]
+        batch_results = batch_data["results"]
+        final_xlsx = batch_data["final_xlsx"]
+
+        total_inserted = sum(r.inserted_count for _, r in batch_results)
+        matched_sheets = list(dict.fromkeys(r.matched_sheet for _, r in batch_results if r.matched_sheet))
+
+        st.divider()
+        st.subheader("🎯 Resumen de Actualización por Cuenta Mayor")
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("PDFs Procesados", len(batch_results))
+        k2.metric("Hojas Actualizadas", ", ".join(matched_sheets) if matched_sheets else "Ninguna")
+        k3.metric("Total Insertados", total_inserted)
+        k4.metric("Hojas en Libro", len(batch_results[-1][1].all_sheets) if batch_results else 0)
+
+        st.download_button(
+            label="⬇️ Descargar Libro Excel Actualizado (.xlsx)",
+            data=final_xlsx,
+            file_name="Analisis_Cuentas_UGEL301_Actualizado.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+        )
+
+        summary_rows = [
+            {
+                "Archivo PDF": pname,
+                "Cuenta Mayor": r.cuenta_mayor or "No detectada",
+                "Descripción": r.cuenta_mayor_desc or "N/A",
+                "Hoja Excel": r.matched_sheet,
+                "Registros Existentes": r.existing_count,
+                "Insertados": r.inserted_count,
+            }
+            for pname, r in batch_results
+        ]
+        st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+
+        for pname, r in batch_results:
+            with st.expander(f"📄 {pname} — Cuenta {r.cuenta_mayor or 'N/A'} → Hoja {r.matched_sheet} (+{r.inserted_count} registros)", expanded=(len(batch_results) == 1)):
+                for w in r.warnings:
+                    st.warning(w)
+                if r.inserted_count > 0:
+                    st.success(f"Se insertaron **{r.inserted_count}** registros faltantes en **{r.matched_sheet}**.")
+                    st.dataframe(r.inserted_df, use_container_width=True, height=280)
+                else:
+                    st.info("La hoja seleccionada ya se encuentra al día; no se detectaron registros faltantes.")
 
 elif mode == "Modo Conciliación / Actualización" and base_bytes and incoming_bytes:
     base_parsed: ParsedSiafData = parse_any_format(base_bytes, "XLSX")
